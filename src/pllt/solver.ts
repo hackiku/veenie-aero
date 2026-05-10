@@ -3,7 +3,7 @@
 // Prandtl Lifting-Line Theory
 
 import { solveLinearSystem } from './math';
-import { parseNACA4 } from '../geometry/naca';
+import { parseNACA4 } from '../airfoil/naca';
 
 export interface AirfoilParams {
 	a0: number;

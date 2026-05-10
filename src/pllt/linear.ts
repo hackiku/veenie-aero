@@ -85,10 +85,7 @@ export function solvePLLT(wing: LinearWingDef, alphaDeg: number, N = 16): PLLTRe
 		const y = (b / 2) * Math.cos(theta);
 		const spanFrac = y / (b / 2); // 1 at root, 0 at tip
 
-		// Linearly interpolate params root→tip
-		const cLocal = tip.chord !== undefined
-			? tip.chord + (root.chord - tip.chord) * spanFrac  // not used here
-			: wing.tipChord + (wing.rootChord - wing.tipChord) * spanFrac;
+		// Linearly interpolate chord and aerodynamic params root→tip
 		const chordLocal = wing.tipChord + (wing.rootChord - wing.tipChord) * spanFrac;
 		const a0Local = tip.a0 + (root.a0 - tip.a0) * spanFrac;
 		const aZL_Local = tip.alphaZeroLiftRad + (root.alphaZeroLiftRad - tip.alphaZeroLiftRad) * spanFrac;
