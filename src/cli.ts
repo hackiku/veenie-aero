@@ -7,6 +7,7 @@
  * Examples:
  *   bun src/cli.ts --span 1.5 --rootNaca 2412 --aoa 6
  *   bun src/cli.ts --span 1.5 --rootNaca 4412 --tipNaca 0012 --sweep --json
+ *   bun src/cli.ts --span 2 --root 0.3 --tip 0.15 --dihedral 5 --sweep-angle 10 --aoa 8
  *   node dist/cli.js --span 2 --root 0.3 --tip 0.15 --aoa 8 --solver nl
  */
 
@@ -24,11 +25,13 @@ const { values } = parseArgs({
 		rootNaca: { type: 'string', default: '2412' },
 		tipNaca: { type: 'string', default: '0012' },
 		twist: { type: 'string', default: '-3.0' },
+		dihedral: { type: 'string', default: '0' },  // degrees
+		'sweep-angle': { type: 'string', default: '0' },  // quarter-chord sweep, degrees
 		aoa: { type: 'string', default: '6.0' },
 		speed: { type: 'string', default: '15.0' },
 		alt: { type: 'string', default: '0' },
-		solver: { type: 'string', default: 'linear' }, // linear | nl
-		sweep: { type: 'boolean', default: false },
+		solver: { type: 'string', default: 'linear' },  // linear | nl
+		sweep: { type: 'boolean', default: false },  // AoA sweep (different from sweep-angle!)
 		json: { type: 'boolean', default: false },
 	},
 	strict: true,
@@ -43,11 +46,16 @@ if (!rootParams || !tipParams) {
 	process.exit(1);
 }
 
+const dihedralDeg = parseFloat(values.dihedral!);
+const sweepDeg = parseFloat(values['sweep-angle']!);
+
 const wing: WingDef = {
 	span: parseFloat(values.span!),
 	rootChord: parseFloat(values.root!),
 	tipChord: parseFloat(values.tip!),
 	twistDeg: parseFloat(values.twist!),
+	dihedralDeg,
+	sweepDeg,
 	root: rootParams,
 	tip: tipParams,
 };
@@ -56,10 +64,10 @@ const aoaDeg = parseFloat(values.aoa!);
 const airspeed = parseFloat(values.speed!);
 const altitude = parseFloat(values.alt!);
 const useNL = values.solver === 'nl';
-const doSweep = values.sweep;
+const doSweep = values.sweep;   // AoA polar sweep
 const asJson = values.json;
 
-// ── Polar sweep ───────────────────────────────────────────────────────────────
+// ── AoA polar sweep ───────────────────────────────────────────────────────────
 if (doSweep) {
 	const polar = polarSweep(wing, airspeed, altitude);
 	if (asJson) {
@@ -84,7 +92,7 @@ if (doSweep) {
 	process.exit(0);
 }
 
-// ── Single point ──────────────────────────────────────────────────────────────
+// ── Single operating point ────────────────────────────────────────────────────
 const t0 = performance.now();
 const result = useNL
 	? calcWingNL(wing, aoaDeg, airspeed, altitude)
@@ -96,19 +104,30 @@ if (asJson) {
 	process.exit(0);
 }
 
+const sweepLabel = sweepDeg ? `  Sweep=${sweepDeg}°` : '';
+const dihedralLabel = dihedralDeg ? `  Dihedral=${dihedralDeg}°` : '';
+
 console.log(`\n=== Veenie Aero Engine (${useNL ? 'NL-LLT' : 'Linear PLLT'}) ===`);
 console.log(`Wing: Span=${wing.span}m  Root=${values.rootNaca} (${wing.rootChord}m)  Tip=${values.tipNaca} (${wing.tipChord}m)`);
-console.log(`Twist: ${wing.twistDeg}°  AoA: ${aoaDeg}°  V: ${airspeed} m/s  Alt: ${altitude} m\n`);
+console.log(`Twist: ${wing.twistDeg}°${dihedralLabel}${sweepLabel}  AoA: ${aoaDeg}°  V: ${airspeed} m/s  Alt: ${altitude} m`);
 
-console.log(`Global Results (${dt.toFixed(2)}ms):`);
+if (dihedralDeg) {
+	console.log(`  Projected span: ${result.projectedSpan.toFixed(3)}m (physical: ${wing.span}m)`);
+}
+if (result.highSweepWarning) {
+	console.log(`  ⚠  Sweep ${sweepDeg}° > 25° — DATCOM correction losing accuracy; consider Weissinger method`);
+}
+
+console.log(`\nGlobal Results (${dt.toFixed(2)}ms):`);
 console.log(`  CL         ${result.CL.toFixed(4)}`);
 console.log(`  CDi        ${result.CDi.toFixed(4)}`);
 console.log(`  CD_total   ${result.CD_total.toFixed(4)}`);
 console.log(`  L/D        ${result.LD.toFixed(2)}`);
 console.log(`  Oswald e   ${result.oswald.toFixed(4)}`);
-console.log(`  Lift       ${result.lift.toFixed(1)} N`);
+console.log(`  Lift       ${result.lift.toFixed(1)} N  ${dihedralDeg ? '(vertical component)' : ''}`);
 console.log(`  Drag       ${result.drag.toFixed(1)} N`);
 console.log(`  Re (MAC)   ${(result.Reynolds / 1000).toFixed(0)}k`);
+
 if (result.lowReynoldsWarning) {
 	console.log(`  ⚠  Re < 150k — profile drag estimate unreliable (laminar/transitional flow)`);
 }
