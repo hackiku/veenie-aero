@@ -217,9 +217,26 @@ export function calcWing(
 	const CD_profile = secCd.Cd;
 	const CD_total = CDi + CD_profile;
 
-	// ── Pitching moment (thin airfoil theory, root section, constant with α) ─
-	// Cm = −π·m   where m = −alphaZeroLiftRad / (2π)
-	const CM = wing.root.alphaZeroLiftRad / 2; // = −π × (−aZL/(2π)) = aZL/2, negative for camber
+	// ── Pitching moment about aerodynamic centre (quarter-chord) ─────────────
+	// Thin airfoil theory gives two moment results depending on reference point:
+	//
+	//   Cm_LE  = −(π/4)·(2α + m_camber)   [about leading edge, varies with α]
+	//   Cm_ac  = −π·m / 2                  [about quarter-chord (AC), constant with α]
+	//
+	// where m is the max camber fraction = −alphaZeroLiftRad / (2π).
+	// Substituting: Cm_ac = −π × (−aZL / (2π)) / 2 = aZL / 4
+	//
+	// The aerodynamic centre (AC) is the correct reference for stability analysis
+	// — Cm_ac is constant with AoA (thin airfoil result) and is what textbooks
+	// tabulate. Negative for cambered airfoils (nose-down moment, as expected).
+	//
+	// Previous version used aZL/2 which was Cm_LE without the α-dependent term —
+	// off by a factor of 2 and wrong reference point.
+	//
+	// Note: this is the 2D section result applied at the root. A full wing CM
+	// requires spanwise integration including induced drag contributions.
+	// Reference: Abbott & von Doenhoff §5, Anderson "Fundamentals" §4.8.
+	const CM = wing.root.alphaZeroLiftRad / 4; // Cm_ac = aZL/4, negative for camber
 
 	// ── Forces — dihedral splits lift into vertical + horizontal components ──
 	// PLLT gives total lift on the swept/projected planform. For a dihedralled
@@ -356,7 +373,7 @@ export function calcWingNL(
 	const CD_profile = nllt.CD_profile;
 	const CD_total = CDi + CD_profile;
 
-	const CM = wing.root.alphaZeroLiftRad / 2;
+	const CM = wing.root.alphaZeroLiftRad / 4; // Cm_ac, see calcWing for full derivation
 	const dihedralRad = dihedralDeg * Math.PI / 180;
 	const liftVertical = q * area * CL * Math.cos(dihedralRad);
 

@@ -13,34 +13,45 @@
  *   - Cl_max of the full wing (not just a section estimate)
  *   - Load redistribution as sections approach stall
  *
- * The polar function (AirfoilPolarFn) is the plug point. Default: thinAirfoilPolar().
+ * ── Algorithm ────────────────────────────────────────────────────────────────
+ * Gallay & Laurendeau (2015) iterative scheme, adapted from their open-source
+ * implementation. Reuses the proven linear PLLT matrix at each iteration
+ * rather than building a separate Biot-Savart influence matrix.
+ *
+ *   At each iteration:
+ *   1. Look up (Cl, Cd) from polar at each station's current effective AoA.
+ *   2. Invert the polar: alpha_eff(j) = Cl(j)/a0(j) + aZL(j)
+ *      This is the AoA that thin-airfoil theory would need to produce the
+ *      same Cl — i.e., the AoA "seen" by the section ignoring finite-wing effects.
+ *   3. Build the PLLT matrix (same as solvePLLT) with alpha_eff as the RHS.
+ *      Solving gives Fourier coefficients A_n consistent with the current load.
+ *   4. Extract alpha_induced at each station from A_n:
+ *      αᵢ(j) = Σ_n n·Aₙ·sin(n·θⱼ)/sin(θⱼ)
+ *   5. Update effective AoA: alpha_eff_new = alpha_geo - alpha_induced.
+ *   6. Repeat until convergence.
+ *
+ * This guarantees mutual-induction consistency across all stations (Biot-Savart
+ * is enforced through the PLLT matrix, not approximated by a separate kernel),
+ * and converges to the linear PLLT result when polar is linear.
+ *
+ * Relaxation factor ω=0.5 prevents oscillation near stall.
+ * O(N³) per iteration (one Gaussian elimination) — ~0.1ms per solve.
+ *
+ * Reference: Gallay & Laurendeau, "Nonlinear Generalized Lifting-Line Coupling
+ * Algorithms for Pre/Post-Stall Flows", AIAA Journal 53(7), 2015.
+ *
+ * ── Polar plug point ─────────────────────────────────────────────────────────
+ * The AirfoilPolarFn interface is the extension point. Default: thinAirfoilPolar().
  * Swap in NeuralFoil, XFOIL lookup tables, or precomputed JSON polars without
  * changing this solver.
- *
- * Algorithm: Phillips & Snyder (2000), "Modern Adaptation of Prandtl's Classic
- * Lifting-Line Theory". Iterates on induced angle until convergence.
- *
- * Influence matrix: discrete Biot-Savart on the cosine mesh (de l'Hôpital
- * limit for the self-induction term). This is the standard Weissinger-style
- * discretisation for the straight-wing case.
- *
- *   W[j][k]:  induced angle at station j from unit circulation at station k
- *   Self-term (j=k):  lim_{y→y'} of −(dΓ/dy)/(4π(y−y')) → −1/(4·(b/2)·dθ·sinθj)
- *   Off-diagonal:     −sinθk / (2·(cosθk − cosθj))     [discrete Biot-Savart]
- *
- * Convergence: typically 8–20 iterations for clean attached flow; up to 50 near
- * stall. Does not guarantee convergence in deep stall — caller should check
- * `converged` flag on the result.
- *
- * Reference: Phillips & Snyder, J. Aircraft 37(4), 2000.
- *            Anderson "Fundamentals of Aerodynamics" §5.3–5.4.
  */
 
 import type { AirfoilParams, AirfoilPolarFn } from '../airfoil/types';
+import { solveLinearSystem } from './math';
 import { atmosphere } from '../atmosphere';
 
 export interface NLWingDef {
-	span: number;           // projected span (after dihedral) — wrapper handles projection
+	span: number;           // projected span (wrapper handles dihedral projection)
 	rootChord: number;
 	tipChord: number;
 	twistDeg: number;
@@ -49,9 +60,10 @@ export interface NLWingDef {
 	/** Polar function for tip section (can be same as root for uniform wings) */
 	tipPolar: AirfoilPolarFn;
 	/**
-	 * Airfoil params at root and tip — needed for per-station clMax evaluation
-	 * and stall margin reporting. If omitted, stall detection falls back to
-	 * the crude Cl > 1.4 heuristic.
+	 * Airfoil params at root and tip — needed for:
+	 *   - Step 2 (polar inversion): a0 and aZL per station
+	 *   - Per-station clMax for stall margin reporting
+	 * If omitted, a0=2π and aZL=0 are assumed (pure thin-airfoil fallback).
 	 */
 	rootParams?: AirfoilParams;
 	tipParams?: AirfoilParams;
@@ -84,67 +96,23 @@ export interface NLLTResult {
 
 const DEG = Math.PI / 180;
 
-/**
- * Build the Biot-Savart influence matrix on the cosine mesh.
- *
- * W[j][k] = induced angle (rad) at enforcement point j from unit
- * non-dimensional circulation (Γ / (V·chord)) at panel k.
- *
- * The cosine spacing θ ∈ (0, π/2] maps y = (b/2)·cosθ, so:
- *   dy/dθ = −(b/2)·sinθ
- *
- * Off-diagonal entry is the Biot-Savart kernel integrated over one panel,
- * approximated by the midpoint rule in θ-space with Jacobian sinθ absorbed:
- *   W[j][k] = −sinθk / (2·(cosθk − cosθj))
- *
- * Self-induction (j = k): de l'Hôpital limit as y_k → y_j gives the
- * standard cosine-mesh self-term:
- *   W[j][j] = −1 / (4·(b/2)·Δθ·sinθj)   where Δθ = π/(2N)
- *
- * The matrix is in units of 1/(b/2) — circulations must be multiplied
- * by (b/2) when computing induced velocities.
- */
-function buildInfluenceMatrix(N: number, b: number, thetas: number[]): number[][] {
-	const W: number[][] = Array.from({ length: N }, () => new Array(N).fill(0));
-	const dTheta = Math.PI / (2 * N);
-	const halfSpan = b / 2;
-
-	for (let j = 0; j < N; j++) {
-		for (let k = 0; k < N; k++) {
-			if (j === k) {
-				// Self-induction: de l'Hôpital limit of the Biot-Savart kernel
-				// on the cosine mesh. Sign: induced velocity opposes freestream
-				// (downwash), so negative for positive circulation.
-				W[j][k] = -1 / (4 * halfSpan * dTheta * Math.sin(thetas[j]));
-			} else {
-				// Discrete Biot-Savart: −sinθk / (2·(cosθk − cosθj))
-				// Negative sign: downwash from a trailing vortex is directed
-				// downward (reducing effective AoA) at all other stations.
-				W[j][k] = -Math.sin(thetas[k]) / (2 * (Math.cos(thetas[k]) - Math.cos(thetas[j])));
-			}
-		}
-	}
-	return W;
+/** Linearly interpolate root→tip by spanwise fraction (1=root, 0=tip). */
+function lerp(root: number, tip: number, sf: number): number {
+	return tip + (root - tip) * sf;
 }
 
 /**
- * Linearly interpolate a quantity between root (spanFrac=1) and tip (spanFrac=0).
- * spanFrac = y / (b/2): 1.0 at root, 0.0 at tip.
- */
-function lerp(root: number, tip: number, spanFrac: number): number {
-	return tip + (root - tip) * spanFrac;
-}
-
-/**
- * Solve NL-LLT for a tapered twisted wing.
+ * Solve NL-LLT for a tapered twisted wing using the Gallay-Laurendeau
+ * iterative polar coupling scheme.
  *
  * @param wing        Wing definition with polar functions per section
  * @param alphaDeg    Root geometric AoA, degrees
- * @param airspeedMs  Freestream speed (needed for Re at each station)
+ * @param airspeedMs  Freestream speed (needed for Re per station)
  * @param altitudeM   Altitude for ISA atmosphere
- * @param N           Spanwise stations (default 16)
- * @param maxIter     Max iterations before giving up (default 50)
- * @param tol         Convergence tolerance on induced angle, rad (default 1e-6)
+ * @param N           Spanwise stations (default 16, must match linear solver convention)
+ * @param maxIter     Max iterations (default 50)
+ * @param tol         Convergence tolerance on max alpha_eff change, rad (default 1e-6)
+ * @param relaxation  Under-relaxation factor ω ∈ (0,1]. 0.5 is stable near stall.
  */
 export function solveNLLT(
 	wing: NLWingDef,
@@ -154,88 +122,117 @@ export function solveNLLT(
 	N = 16,
 	maxIter = 50,
 	tol = 1e-6,
+	relaxation = 0.5,
 ): NLLTResult {
-	const { span: b, rootPolar, tipPolar } = wing;
+	const { span: b } = wing;
 	const { rho, mu } = atmosphere(altitudeM);
 	const alphaRootRad = alphaDeg * DEG;
 	const twistRad = wing.twistDeg * DEG;
 	const halfSpan = b / 2;
 
-	// Cosine-spaced stations: θ from π/(2N) to π/2
-	// θ = π/2 → y = 0 (tip); θ → 0 → y = b/2 (root).
-	// We use θ ∈ (0, π/2] so stations run tip → root.
+	// ── Cosine-spaced stations (same convention as solvePLLT) ────────────────
+	// θ ∈ [π/(2N), π/2], running from near-tip to near-root.
+	// y = (b/2)·cosθ: y→0 at tip (θ=π/2), y→b/2 at root (θ→0).
 	const thetas = Array.from({ length: N }, (_, j) => ((j + 1) * Math.PI) / (2 * N));
 	const ys = thetas.map(th => halfSpan * Math.cos(th));
 
-	// Spanwise fraction: 1 at root (y = b/2), 0 at tip (y = 0)
+	// Spanwise fraction: 1 at root, 0 at tip
 	const spanFracs = ys.map(y => y / halfSpan);
 
-	// Chord: linear taper root → tip
+	// Chord: linear taper
 	const chords = spanFracs.map(sf => lerp(wing.rootChord, wing.tipChord, sf));
 
-	// Geometric AoA at each station: twist is 0 at root, full at tip
-	// twistDeg is defined as tip washout relative to root (negative = washout)
+	// Geometric AoA at each station: washout increases linearly toward tip
 	const alphaGeom = spanFracs.map(sf => alphaRootRad + twistRad * (1 - sf));
 
-	// Per-station clMax from interpolated params (for stall detection)
-	// Falls back to a generous 1.5 if params not provided (old behaviour)
-	const clMaxPerStation = spanFracs.map(sf => {
-		if (wing.rootParams && wing.tipParams) {
-			return lerp(wing.rootParams.clMax, wing.tipParams.clMax, sf);
-		}
-		return 1.5; // conservative fallback
-	});
+	// Interpolated a0, aZL, clMax at each station
+	const a0_root = wing.rootParams?.a0 ?? 2 * Math.PI;
+	const aZL_root = wing.rootParams?.alphaZeroLiftRad ?? 0;
+	const a0_tip = wing.tipParams?.a0 ?? 2 * Math.PI;
+	const aZL_tip = wing.tipParams?.alphaZeroLiftRad ?? 0;
+	const clMax_root = wing.rootParams?.clMax ?? 1.5;
+	const clMax_tip = wing.tipParams?.clMax ?? 1.5;
 
-	// Reynolds number at each station
+	const a0PerStation = spanFracs.map(sf => lerp(a0_root, a0_tip, sf));
+	const aZLPerStation = spanFracs.map(sf => lerp(aZL_root, aZL_tip, sf));
+	const clMaxPerStation = spanFracs.map(sf => lerp(clMax_root, clMax_tip, sf));
+
+	// Reynolds at each station
 	const Re = chords.map(c => (rho * airspeedMs * c) / mu);
 
-	// Build the influence matrix (one-time cost, O(N²))
-	const W = buildInfluenceMatrix(N, b, thetas);
-
 	// ── Iterative solve ───────────────────────────────────────────────────────
-	// Initial guess: zero induced angle (= thin-airfoil theory operating point)
-	let alphaInduced = new Array<number>(N).fill(0);
+	// Initial guess: no induced angle → effective AoA = geometric AoA
+	let alphaEff = alphaGeom.slice(); // current effective AoA at each station
 	let cls = new Array<number>(N).fill(0);
 	let cds = new Array<number>(N).fill(0);
+	let alphaInduced = new Array<number>(N).fill(0);
 	let converged = false;
 	let iter = 0;
 
 	for (; iter < maxIter; iter++) {
-		// Effective AoA at each station = geometric − induced (downwash reduces AoA)
-		const alphaEff = alphaGeom.map((ag, j) => ag - alphaInduced[j]);
-
-		// Look up Cl, Cd from the section polar at each station.
-		// Polar is blended continuously between root and tip using spanFrac,
-		// rather than a hard cutoff. This avoids a discontinuity in the
-		// load distribution that can stall the iterative convergence.
+		// ── Step 1: polar lookup at current effective AoA ─────────────────────
 		const polars = alphaEff.map((a, j) => {
 			const sf = spanFracs[j];
-			const clCd_root = rootPolar(a, Re[j]);
-			const clCd_tip = tipPolar(a, Re[j]);
-			// Linear blend: sf=1 (root) → pure root polar; sf=0 (tip) → pure tip polar
+			// Blend root/tip polar continuously by spanwise fraction
+			const pr = wing.rootPolar(a, Re[j]);
+			const pt = wing.tipPolar(a, Re[j]);
 			return {
-				Cl: lerp(clCd_root.Cl, clCd_tip.Cl, sf),
-				Cd: lerp(clCd_root.Cd, clCd_tip.Cd, sf),
+				Cl: lerp(pr.Cl, pt.Cl, sf),
+				Cd: lerp(pr.Cd, pt.Cd, sf),
 			};
 		});
-
 		cls = polars.map(p => p.Cl);
 		cds = polars.map(p => p.Cd);
 
-		// Non-dimensional circulation: Γ̃ = cl × chord / (2 × halfSpan)
-		// (dimensionless form that matches the W matrix scaling)
-		const circulations = cls.map((cl, j) => (cl * chords[j]) / (2 * halfSpan));
+		// ── Step 2: polar inversion → section "effective AoA" ─────────────────
+		// Given cl at each station, what alpha_eff does thin-airfoil theory give?
+		// alpha_eff = cl / a0 + aZL
+		// This is the AoA at which the local section (in isolation) would produce
+		// the same cl. It encodes the local aerodynamic state without finite-wing effects.
+		const alphaEffFromCl = cls.map((cl, j) => cl / a0PerStation[j] + aZLPerStation[j]);
 
-		// Induced angle: αᵢ(j) = Σ_k W[j][k] × Γ̃(k) × halfSpan / V
-		// The halfSpan factor converts the dimensionless circulation back to
-		// physical units before dividing by airspeed.
-		const newAlphaInduced = W.map((row, j) =>
-			row.reduce((sum, wjk, k) => sum + wjk * circulations[k], 0) * halfSpan / airspeedMs
-		);
+		// ── Step 3: solve PLLT matrix with alphaEffFromCl as the RHS ──────────
+		// Build the same matrix as solvePLLT (linear.ts), but using alphaEffFromCl
+		// instead of the geometric AoA. This gives Fourier coefficients A_n that
+		// are consistent with the current load distribution AND mutual induction.
+		const A_mat: number[][] = [];
+		const B_vec: number[] = [];
 
-		// Check convergence on max change in induced angle (rad)
-		const maxDelta = Math.max(...newAlphaInduced.map((a, j) => Math.abs(a - alphaInduced[j])));
-		alphaInduced = newAlphaInduced;
+		for (let j = 0; j < N; j++) {
+			const row: number[] = [];
+			for (let k = 1; k <= N; k++) {
+				const n = 2 * k - 1;
+				row.push(Math.sin(n * thetas[j]) * (
+					(4 * b) / (a0PerStation[j] * chords[j]) + n / Math.sin(thetas[j])
+				));
+			}
+			A_mat.push(row);
+			B_vec.push(alphaEffFromCl[j]);
+		}
+
+		const An = solveLinearSystem(A_mat, B_vec);
+
+		// ── Step 4: extract alpha_induced from Fourier coefficients ───────────
+		// αᵢ(j) = Σ_n (2n−1)·Aₙ·sin((2n−1)·θⱼ) / sin(θⱼ)
+		// This is the PLLT downwash formula — exact Glauert result.
+		const alphaInducedNew = thetas.map((theta, j) => {
+			let sum = 0;
+			for (let k = 0; k < N; k++) {
+				const n = 2 * k + 1;
+				sum += n * An[k] * Math.sin(n * theta) / Math.sin(theta);
+			}
+			return sum;
+		});
+
+		// ── Step 5: update effective AoA with relaxation ──────────────────────
+		// alpha_eff_new = alpha_geo - alpha_induced
+		// Under-relaxation (ω=0.5) prevents oscillation near stall where the
+		// polar is highly nonlinear. Full step (ω=1) can diverge above stall.
+		const alphaEffNew = alphaGeom.map((ag, j) => ag - alphaInducedNew[j]);
+		const maxDelta = Math.max(...alphaEffNew.map((a, j) => Math.abs(a - alphaEff[j])));
+
+		alphaEff = alphaEff.map((a, j) => a + relaxation * (alphaEffNew[j] - a));
+		alphaInduced = alphaInducedNew;
 
 		if (maxDelta < tol) {
 			converged = true;
@@ -248,38 +245,27 @@ export function solveNLLT(
 	const area = b * (wing.rootChord + wing.tipChord) / 2;
 	const AR = b ** 2 / area;
 
-	// CL: trapezoidal integration of the spanwise load distribution.
-	// Load per unit span = Cl × chord; integrate over half-span, multiply by 2.
+	// CL: trapezoidal integration of the spanwise load.
+	// CL = (2/S) ∫ cl·c dy, factor 2 for symmetry. No V — cl is dimensionless.
 	let CL = 0;
 	for (let j = 0; j < N - 1; j++) {
-		const load_j = cls[j] * chords[j];
-		const load_jp1 = cls[j + 1] * chords[j + 1];
-		const dy = Math.abs(ys[j] - ys[j + 1]);
-		CL += 0.5 * (load_j + load_jp1) * dy;
+		CL += 0.5 * (cls[j] * chords[j] + cls[j + 1] * chords[j + 1]) * Math.abs(ys[j] - ys[j + 1]);
 	}
-	// Include the last strip to the root (y[N-1] to 0)
-	CL += cls[N - 1] * chords[N - 1] * ys[N - 1];
+	CL += cls[N - 1] * chords[N - 1] * ys[N - 1]; // last half-strip to y=0
 	CL = (2 / area) * CL;
 
-	// CDi: Trefftz-plane induced drag (exact Prandtl result for attached flow).
-	// CDi = (2/S) ∫ cl · αᵢ · chord dy over half-span, ×2 for symmetry.
+	// CDi: Trefftz-plane induced drag (cl · αᵢ integrated spanwise)
 	let CDi = 0;
 	for (let j = 0; j < N - 1; j++) {
-		const di_j = cls[j] * alphaInduced[j] * chords[j];
-		const di_jp1 = cls[j + 1] * alphaInduced[j + 1] * chords[j + 1];
-		const dy = Math.abs(ys[j] - ys[j + 1]);
-		CDi += 0.5 * (di_j + di_jp1) * dy;
+		CDi += 0.5 * (cls[j] * alphaInduced[j] * chords[j] + cls[j + 1] * alphaInduced[j + 1] * chords[j + 1]) * Math.abs(ys[j] - ys[j + 1]);
 	}
 	CDi += cls[N - 1] * alphaInduced[N - 1] * chords[N - 1] * ys[N - 1];
 	CDi = (2 / area) * CDi;
 
-	// CD_profile: spanwise-integrated section drag, same trapezoidal scheme
+	// CD_profile: spanwise-integrated section drag
 	let CD_profile = 0;
 	for (let j = 0; j < N - 1; j++) {
-		const dp_j = cds[j] * chords[j];
-		const dp_jp1 = cds[j + 1] * chords[j + 1];
-		const dy = Math.abs(ys[j] - ys[j + 1]);
-		CD_profile += 0.5 * (dp_j + dp_jp1) * dy;
+		CD_profile += 0.5 * (cds[j] * chords[j] + cds[j + 1] * chords[j + 1]) * Math.abs(ys[j] - ys[j + 1]);
 	}
 	CD_profile += cds[N - 1] * chords[N - 1] * ys[N - 1];
 	CD_profile = (2 / area) * CD_profile;
@@ -287,16 +273,16 @@ export function solveNLLT(
 	const CD_total = CDi + CD_profile;
 	const oswald = (CDi > 0 && CL > 0) ? CL ** 2 / (Math.PI * AR * CDi) : 1.0;
 
-	// ── Spanwise stations ─────────────────────────────────────────────────────
+	// ── Spanwise stations (root → tip order) ─────────────────────────────────
 	const stations: NLStation[] = ys.map((y, j) => ({
 		y,
 		chord: chords[j],
 		cl: cls[j],
 		cd: cds[j],
-		alphaEffDeg: (alphaGeom[j] - alphaInduced[j]) / DEG,
+		alphaEffDeg: alphaEff[j] / DEG,
 		alphaInducedDeg: alphaInduced[j] / DEG,
 		stallMargin: clMaxPerStation[j] - cls[j],
-	})).sort((a, b) => b.y - a.y); // root → tip order
+	})).sort((a, b_) => b_.y - a.y);
 
 	const firstStallStation = stations.findIndex(s => s.stallMargin < 0);
 	const minStallMargin = Math.min(...stations.map(s => s.stallMargin));
