@@ -73,7 +73,17 @@ export function generateNACA4(code: string, n = 60): AirfoilProfile | null {
 		camberLine.push({ x, y: yc });
 	}
 
-	return { upper, lower, camberLine, code: code.toUpperCase(), maxCamber: m, camberPos: p, thickness: t };
+	// Reverse upper so it goes TE -> LE. 
+	// This matches the standard UIUC continuous loop: TE -> LE -> TE
+	return {
+		upper: upper.reverse(),
+		lower,
+		camberLine,
+		code: code.toUpperCase(),
+		maxCamber: m,
+		camberPos: p,
+		thickness: t
+	};
 }
 
 export const NACA_PRESETS = [

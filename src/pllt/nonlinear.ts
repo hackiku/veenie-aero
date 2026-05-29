@@ -189,7 +189,14 @@ export function solveNLLT(
 		// alpha_eff = cl / a0 + aZL
 		// This is the AoA at which the local section (in isolation) would produce
 		// the same cl. It encodes the local aerodynamic state without finite-wing effects.
-		const alphaEffFromCl = cls.map((cl, j) => cl / a0PerStation[j] + aZLPerStation[j]);
+		// const alphaEffFromCl = cls.map((cl, j) => cl / a0PerStation[j] + aZLPerStation[j]);
+
+		const alphaEffFromCl = cls.map((cl, j) => {
+			const a = cl / a0PerStation[j] + aZLPerStation[j];
+			// Clamp to prevent runaway on near-zero cl stations
+			return Math.max(-0.3, Math.min(0.5, a));
+		});
+
 
 		// ── Step 3: solve PLLT matrix with alphaEffFromCl as the RHS ──────────
 		// Build the same matrix as solvePLLT (linear.ts), but using alphaEffFromCl
