@@ -184,24 +184,14 @@ export function solveNLLT(
 		cls = polars.map(p => p.Cl);
 		cds = polars.map(p => p.Cd);
 
-		// ── Step 2: polar inversion → section "effective AoA" ─────────────────
-		// Given cl at each station, what alpha_eff does thin-airfoil theory give?
-		// alpha_eff = cl / a0 + aZL
-		// This is the AoA at which the local section (in isolation) would produce
-		// the same cl. It encodes the local aerodynamic state without finite-wing effects.
-		// const alphaEffFromCl = cls.map((cl, j) => cl / a0PerStation[j] + aZLPerStation[j]);
-
-		const alphaEffFromCl = cls.map((cl, j) => {
-			const a = cl / a0PerStation[j] + aZLPerStation[j];
-			// Clamp to prevent runaway on near-zero cl stations
-			return Math.max(-0.3, Math.min(0.5, a));
-		});
 
 
-		// ── Step 3: solve PLLT matrix with alphaEffFromCl as the RHS ──────────
-		// Build the same matrix as solvePLLT (linear.ts), but using alphaEffFromCl
-		// instead of the geometric AoA. This gives Fourier coefficients A_n that
-		// are consistent with the current load distribution AND mutual induction.
+		// ── Step 2 & 3: Stabilized Pseudo-Linear Matrix Solve ─────────────────
+		// Instead of a direct Fourier transform (which oscillates), we use the full 
+		// PLLT matrix but set the RHS to (Cl_polar / a0 + alpha_ind_old).
+		// This forces LHS (Cl_new/a0 + alpha_ind_new) to converge to the polar.
+		const rhs = cls.map((cl, j) => cl / a0PerStation[j] + alphaInduced[j]);
+
 		const A_mat: number[][] = [];
 		const B_vec: number[] = [];
 
@@ -214,8 +204,43 @@ export function solveNLLT(
 				));
 			}
 			A_mat.push(row);
-			B_vec.push(alphaEffFromCl[j]);
+			B_vec.push(rhs[j]);
 		}
+
+
+		// ── Step 2: polar inversion → section "effective AoA" ─────────────────
+		// Given cl at each station, what alpha_eff does thin-airfoil theory give?
+		// alpha_eff = cl / a0 + aZL
+		// This is the AoA at which the local section (in isolation) would produce
+		// the same cl. It encodes the local aerodynamic state without finite-wing effects.
+		// const alphaEffFromCl = cls.map((cl, j) => cl / a0PerStation[j] + aZLPerStation[j]);
+
+		// const alphaEffFromCl = cls.map((cl, j) => {
+		// 	const a = cl / a0PerStation[j] + aZLPerStation[j];
+		// 	// Clamp to prevent runaway on near-zero cl stations
+		// 	return Math.max(-0.3, Math.min(0.5, a));
+		// });
+
+
+		// ── Step 3: solve PLLT matrix with alphaEffFromCl as the RHS ──────────
+		// Build the same matrix as solvePLLT (linear.ts), but using alphaEffFromCl
+		// instead of the geometric AoA. This gives Fourier coefficients A_n that
+		// are consistent with the current load distribution AND mutual induction.
+
+		// const A_mat: number[][] = [];
+		// const B_vec: number[] = [];
+
+		// for (let j = 0; j < N; j++) {
+		// 	const row: number[] = [];
+		// 	for (let k = 1; k <= N; k++) {
+		// 		const n = 2 * k - 1;
+		// 		row.push(Math.sin(n * thetas[j]) * (
+		// 			(4 * b) / (a0PerStation[j] * chords[j]) + n / Math.sin(thetas[j])
+		// 		));
+		// 	}
+		// 	A_mat.push(row);
+		// 	B_vec.push(alphaEffFromCl[j]);
+		// }
 
 		const An = solveLinearSystem(A_mat, B_vec);
 

@@ -79,6 +79,7 @@ function calcMAC(rootChord: number, tipChord: number): number {
 	return (2 / 3) * rootChord * (1 + taper + taper ** 2) / (1 + taper);
 }
 
+
 export function calcWing(
 	wing: WingDef,
 	alphaDeg: number,
@@ -196,7 +197,8 @@ export function calcWingNL(
 	altitudeM: number,
 	rootPolarFn?: AirfoilPolarFn,
 	tipPolarFn?: AirfoilPolarFn,
-): Omit<WingResults, 'stations'> & { stations: import('./nonlinear').NLStation[] } {
+): Omit<WingResults, 'stations'> & { stations: import('./nonlinear').NLStation[], converged: boolean, iterations: number } {
+
 	const { rho, mu, speedOfSound } = atmosphere(altitudeM);
 
 	const dihedralDeg = wing.dihedralDeg ?? 0;
@@ -269,5 +271,7 @@ export function calcWingNL(
 		stations: nllt.stations,
 		lowReynoldsWarning: Re < 150_000,
 		highSweepWarning: Math.abs(sweepDeg) > 25,
+		converged: nllt.converged,
+		iterations: nllt.iterations,
 	};
 }
