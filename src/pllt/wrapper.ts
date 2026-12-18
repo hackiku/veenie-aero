@@ -1,13 +1,10 @@
 /**
- * pllt/wrapper.ts — Re-stall correction added.
+ * pllt/wrapper.ts
  *
- * The only change from the previous version:
- *   - Import reStallCorrection from airfoil/params
- *   - Apply it to stallAngleDeg in the returned WingResults
- *   - isStalled now uses the Re-corrected angle
- *
- * Everything else (dihedral, sweep, DATCOM, forces) unchanged.
- * See the original wrapper.ts for full documentation.
+ * Flight-condition layer over the PLLT solvers: ISA atmosphere, Reynolds and
+ * Mach, dihedral (solve on the projected span, tilt the lift vector by Γ),
+ * DATCOM sweep correction to the lift slope, profile drag, forces, and the
+ * Re-corrected stall angle.
  */
 
 import { atmosphere } from '../atmosphere';
@@ -42,7 +39,7 @@ export interface WingResults {
 	lift: number;
 	drag: number;
 	isStalled: boolean;
-	stallAngleDeg: number;    // ← now Re-corrected
+	stallAngleDeg: number;    // Re-corrected
 	minStallMargin: number;
 	firstStallStation: number | null;
 	stations: WingSection[];
@@ -127,7 +124,7 @@ export function calcWing(
 	const liftVertical = liftTotal * Math.cos(dihedralRad);
 	const dragForce = q * area * CD_total;
 
-	// ── Re-corrected stall angle (the new bit) ─────────────────────────────────
+	// ── Re-corrected stall angle ───────────────────────────────────────────────
 	const stallGeometric = wing.root.stallAngleDeg;
 	const stallCorrected = stallGeometric + reStallCorrection(Re);
 	// isStalled uses the Re-corrected threshold so altitude+speed affect it
@@ -155,7 +152,7 @@ export function calcWing(
 		lift: liftVertical,
 		drag: dragForce,
 		isStalled,
-		stallAngleDeg: stallCorrected,   // ← Re-corrected, not raw geometry
+		stallAngleDeg: stallCorrected,   // Re-corrected, not raw geometry
 		minStallMargin: pllt.minStallMargin,
 		firstStallStation: pllt.firstStallStation,
 		stations: pllt.stations,

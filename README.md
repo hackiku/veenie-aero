@@ -1,18 +1,24 @@
 # @veenie/aero
 
-[![npm](https://img.shields.io/npm/v/@veenie/aero?color=fe4100&labelColor=171d27)](https://www.npmjs.com/package/@veenie/aero)
-[![license](https://img.shields.io/npm/l/@veenie/aero?color=fe4100&labelColor=171d27)](LICENSE)
-[![bundle size](https://img.shields.io/bundlephobia/minzip/@veenie/aero?color=fe4100&labelColor=171d27)](https://bundlephobia.com/package/@veenie/aero)
-
-Prandtl Lifting-Line Theory solver and aerodynamics physics engine in TypeScript. Zero dependencies, 5kb, runs in the browser or Node.
+Prandtl Lifting-Line Theory solver and aerodynamics physics engine in TypeScript. Zero dependencies, runs in the browser or Node.
 
 Used in [AeroSheet](https://veenie.space/tools/aerosheet) — a wing aerodynamics designer that runs inside Google Sheets.
 
-## Quick start
+## Install
+
+Not on npm yet. Build it and link it into the project that uses it:
 
 ```bash
-npm install @veenie/aero
+git clone https://github.com/hackiku/veenie-aero && cd veenie-aero
+bun install && bun run build && bun link
 ```
+
+```bash
+# in the consuming project (AeroSheet declares "@veenie/aero": "link:@veenie/aero")
+bun link @veenie/aero
+```
+
+## Quick start
 
 ```typescript
 import { nacaToParams, calcWing } from '@veenie/aero'
@@ -28,14 +34,15 @@ const result = calcWing(
 )
 
 console.log(result.CL, result.LD, result.lift)
-// 0.4331  14.2  10.9 N
+// 0.6606  15.0  25.3 N
 ```
 
-Or from the CLI:
+Or from the CLI (after `bun run build`):
 
 ```bash
-npx @veenie/aero --span 1.5 --rootNaca 4412 --tipNaca 0012 --aoa 6
-npx @veenie/aero --span 1.5 --rootNaca 4412 --sweep --json
+node dist/cli.js --span 1.5 --root 0.25 --tip 0.12 --rootNaca 4412 --tipNaca 0012 --twist -3 --aoa 6
+node dist/cli.js --span 1.5 --rootNaca 4412 --sweep --json
+bun src/cli.ts --span 2 --solver nl --aoa 8
 ```
 
 ## What it does
@@ -43,26 +50,33 @@ npx @veenie/aero --span 1.5 --rootNaca 4412 --sweep --json
 16-station Prandtl Lifting-Line Theory matrix solve. The full spanwise circulation distribution, not just a wing-average Cl. Root vs tip stall, washout effects, induced drag via Oswald efficiency — all in about 1ms.
 
 ```
-=== Veenie Aero Engine ===
+=== Veenie Aero Engine (Linear PLLT) ===
 Wing: Span=1.5m  Root=4412 (0.25m)  Tip=0012 (0.12m)
-Twist: -3°  AoA: 6°
+Twist: -3°  AoA: 6°  V: 15 m/s  Alt: 0 m
 
-Global Results (0.69ms):
-  CL         0.4331
-  CDi        0.0120
-  CD_total   0.0281
-  L/D        15.4
-  Oswald e   0.6649
-  Lift       10.9 N
+Global Results:
+  CL         0.6606
+  CDi        0.0189
+  CD_total   0.0440
+  L/D        15.03
+  Oswald e   0.9059
+  Lift       25.3 N
 
-Spanwise Distribution (root to tip):
-   y (m)  chord    Cl      αi (°)  Stall margin
-  ──────────────────────────────────────────────
-    0.75  0.250  0.4086   -0.73°   1.127
-    0.68  0.260  0.4256    0.09°   1.135
+Spanwise Distribution (root → tip):
+   y (m)  chord       Cl   αi (°)  Stall margin
+  ────────────────────────────────────────────────────
+    0.00  0.250   0.7938     3.53  1.189
+    0.07  0.237   0.8044     2.74  1.149
     ...
-    0.00  0.120  0.1071    7.00°   1.559
+    0.75  0.121   0.1067     2.14  1.572
 ```
+
+### Conventions
+
+- `y` is measured from the centreline: `y = 0` is the root, `y = b/2` the tip. Stations come back ordered root → tip.
+- `CL = π·AR·A₁`, `CDi = π·AR·Σ n·Aₙ²`, `e = A₁² / Σ n·Aₙ²` (Glauert's closed forms).
+- Zero-lift angle comes from thin-airfoil theory integrated over the actual camber line, so UIUC profiles get their own value, not a NACA estimate.
+- `firstStallStation` is the index of the station with the least stall margin, or `null` while none is past `Cl_max`.
 
 ## API
 
@@ -81,7 +95,7 @@ polarSweep(wing, airspeedMs, altitudeM): WingResults[]
 bestGlidePoint(polar: WingResults[]): WingResults | null
 
 // Nonlinear variant — iterative, polar-fed, catches stall correctly
-calcWingNL(wing, alphaDeg, airspeedMs, altitudeM, rootPolar?, tipPolar?): WingResults
+calcWingNL(wing, alphaDeg, airspeedMs, altitudeM, rootPolar?, tipPolar?): WingResults & { converged, iterations }
 ```
 
 ### Airfoil params
@@ -93,8 +107,12 @@ nacaToParams('2412'): AirfoilParams | null
 // From a loaded geometry profile (UIUC JSON, etc.)
 profileToParams(profile: AirfoilProfile): AirfoilParams
 
-// From thickness/camber stats only
-statsToParams(maxCamber, thickness): AirfoilParams
+// From thickness/camber stats only (camber peak at 40% unless given)
+statsToParams(maxCamber, thickness, camberPos?): AirfoilParams
+
+// Thin-airfoil zero-lift angle, rad
+zeroLiftAngle(camberLine: AirfoilPoint[]): number
+naca4ZeroLiftAngle(m, p): number
 ```
 
 The solver takes `AirfoilParams` at root and tip, not NACA code strings. This is intentional — it means you can feed it any airfoil source (NACA generator, UIUC database, NeuralFoil polars) without touching the solver.
@@ -143,7 +161,7 @@ The original Fortran used Cramer's Rule for the linear system (O(N!) complexity)
 
 ## Contributing
 
-If you spot wrong physics, open an issue with a reference. If you know better values for the stall model, submit a PR. If you have NeuralFoil or XFOIL polar data you want to plug in via `AirfoilPolarFn`, that's exactly what the interface is for.
+If you spot wrong physics, open an issue with a reference. Run the suite with `bunx vitest run`. If you know better values for the stall model, submit a PR. If you have NeuralFoil or XFOIL polar data you want to plug in via `AirfoilPolarFn`, that's exactly what the interface is for.
 
 If you work on Venus atmospheric aerobots, we should probably talk: [ivan@veenie.space](mailto:ivan@veenie.space)
 

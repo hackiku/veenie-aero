@@ -16,8 +16,24 @@ import { nacaToParams } from './airfoil/params';
 import { calcWing, calcWingNL, polarSweep } from './pllt/wrapper';
 import type { WingDef } from './pllt/wrapper';
 
+// node:util parseArgs reads "--twist -3" as a missing value. Join a flag with a
+// following negative number ("--twist=-3") so the natural form works.
+function joinNegativeValues(argv: string[]): string[] {
+	const out: string[] = [];
+	for (let i = 0; i < argv.length; i++) {
+		const a = argv[i], next = argv[i + 1];
+		if (a.startsWith('--') && !a.includes('=') && next !== undefined && /^-\d/.test(next)) {
+			out.push(`${a}=${next}`);
+			i++;
+		} else {
+			out.push(a);
+		}
+	}
+	return out;
+}
+
 const { values } = parseArgs({
-	args: process.argv.slice(2),
+	args: joinNegativeValues(process.argv.slice(2)),
 	options: {
 		span: { type: 'string', default: '2.0' },
 		root: { type: 'string', default: '0.3' },
