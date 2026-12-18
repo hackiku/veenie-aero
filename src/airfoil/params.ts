@@ -11,7 +11,9 @@
  *   - Lift slope a0: thin airfoil theory gives 2π ≈ 6.283/rad.
  *     Corrected for thickness: a0 ≈ 2π(1 + 0.77·t/c) per experimental data.
  *     For NACA 0012 (t/c=0.12): 6.283 × 1.0924 ≈ 6.86 vs XFOIL ~6.7 at Re=1M.
- *   - Zero-lift angle: thin airfoil result α₀ = −2π·m (camber effect).
+ *   - Zero-lift angle: thin airfoil theory, integrated over the actual camber
+ *     line: α₀ = −(1/π)∫₀^π (dyc/dx)(cosθ − 1) dθ.  NACA 2412 → −2.08°,
+ *     4412 → −4.15°, matching Abbott & von Doenhoff to within ~0.2°.
  *   - Stall angle: empirical Kostić baseline + Re-dependent correction.
  *     At Re > 500k: boundary layer stays attached longer → higher stall angle.
  *     At Re < 200k: transition effects dominate, laminar separation → earlier stall.
@@ -28,9 +30,59 @@
  * Callers add this to the baseline stallAngleDeg when Re is available.
  */
 
-import type { AirfoilProfile, AirfoilParams } from './types';
+import type { AirfoilPoint, AirfoilProfile, AirfoilParams } from './types';
+import { camberAt } from './naca';
 
 const TWO_PI = 2 * Math.PI;
+
+/** Beyond this the camber data is not a real airfoil; fall back to the NACA estimate. */
+const MAX_ABS_ALPHA0 = 20 * Math.PI / 180;
+
+/**
+ * Thin-airfoil zero-lift angle (rad) of a camber line given as points with x
+ * normalised to chord (any order). Exact for a piecewise-linear camber line:
+ * on each segment the slope s is constant and
+ *   ∫ (cosθ − 1) dθ = sinθ − θ,  with x = (1 − cosθ)/2.
+ */
+export function zeroLiftAngle(camberLine: AirfoilPoint[]): number {
+	const pts = camberLine
+		.filter(p => Number.isFinite(p.x) && Number.isFinite(p.y))
+		.map(p => ({ x: Math.min(1, Math.max(0, p.x)), y: p.y }))
+		.sort((a, b) => a.x - b.x);
+	const F = (x: number) => {
+		const th = Math.acos(1 - 2 * x);
+		return Math.sin(th) - th;
+	};
+	let sum = 0;
+	for (let i = 0; i < pts.length - 1; i++) {
+		const dx = pts[i + 1].x - pts[i].x;
+		if (dx < 1e-9) continue;
+		const slope = (pts[i + 1].y - pts[i].y) / dx;
+		sum += slope * (F(pts[i + 1].x) - F(pts[i].x));
+	}
+	return -sum / Math.PI;
+}
+
+/** Zero-lift angle (rad) of a NACA 4-digit mean line, m and p as chord fractions. */
+export function naca4ZeroLiftAngle(m: number, p: number): number {
+	if (m === 0 || p <= 0 || p >= 1) return 0;
+	const n = 400;
+	const line = Array.from({ length: n + 1 }, (_, i) => {
+		const x = (1 - Math.cos((Math.PI * i) / n)) / 2;
+		return { x, y: camberAt(x, m, p).yc };
+	});
+	return zeroLiftAngle(line);
+}
+
+/** Section parameters from lift slope inputs. Shared by every factory below. */
+function buildParams(maxCamber: number, thickness: number, alphaZeroLiftRad: number): AirfoilParams {
+	const a0 = TWO_PI * (1 + 0.77 * thickness);
+	// Stall angle: Kostić empirical baseline (geometry only, Re=500k reference)
+	// base 14° − camber penalty − |thickness deviation from optimal 12%|
+	const stallAngleDeg = Math.max(8, 14 - maxCamber * 100 * 0.4 - Math.abs((thickness - 0.12) * 15));
+	const clMax = a0 * (stallAngleDeg * (Math.PI / 180) - alphaZeroLiftRad);
+	return { a0, alphaZeroLiftRad, clMax, stallAngleDeg, thickness };
+}
 
 /**
  * Re-dependent stall angle correction.
@@ -61,21 +113,13 @@ export function reStallCorrection(Re: number): number {
  */
 export function profileToParams(profile: AirfoilProfile): AirfoilParams {
 	const { maxCamber: m, thickness: t } = profile;
+	const p = profile.camberPos > 0 && profile.camberPos < 1 ? profile.camberPos : 0.4;
 
-	// Thickness-corrected lift slope (empirical, ~1% error vs XFOIL at Re=500k)
-	const a0 = TWO_PI * (1 + 0.77 * t);
-
-	// Thin airfoil zero-lift angle
-	const alphaZeroLiftRad = -TWO_PI * m;
-
-	// Stall angle: Kostić empirical baseline (geometry only, Re=500k reference)
-	// base 14° − camber penalty − |thickness deviation from optimal 12%|
-	const stallAngleDeg = Math.max(8, 14 - m * 100 * 0.4 - Math.abs((t - 0.12) * 15));
-
-	// Max Cl at stall
-	const clMax = a0 * (stallAngleDeg * (Math.PI / 180) - alphaZeroLiftRad);
-
-	return { a0, alphaZeroLiftRad, clMax, stallAngleDeg, thickness: t };
+	let alpha0 = profile.camberLine?.length > 2 ? zeroLiftAngle(profile.camberLine) : NaN;
+	if (!Number.isFinite(alpha0) || Math.abs(alpha0) > MAX_ABS_ALPHA0) {
+		alpha0 = naca4ZeroLiftAngle(m, p);
+	}
+	return buildParams(m, t, alpha0);
 }
 
 /**
@@ -87,24 +131,17 @@ export function nacaToParams(code: string): AirfoilParams | null {
 	if (d.length !== 4) return null;
 
 	const m = parseInt(d[0]) / 100;
+	const p = parseInt(d[1]) / 10;
 	const t = parseInt(d.slice(2)) / 100;
 
-	const a0 = TWO_PI * (1 + 0.77 * t);
-	const alphaZeroLiftRad = -TWO_PI * m;
-	const stallAngleDeg = Math.max(8, 14 - m * 100 * 0.4 - Math.abs((t - 0.12) * 15));
-	const clMax = a0 * (stallAngleDeg * (Math.PI / 180) - alphaZeroLiftRad);
-
-	return { a0, alphaZeroLiftRad, clMax, stallAngleDeg, thickness: t };
+	return buildParams(m, t, naca4ZeroLiftAngle(m, p));
 }
 
 /**
  * Generic fallback for non-NACA airfoils where only thickness/camber stats
  * are known (e.g. from a manifest entry without full coordinate data).
+ * Assumes the camber peak sits at 40% chord unless told otherwise.
  */
-export function statsToParams(maxCamber: number, thickness: number): AirfoilParams {
-	const a0 = TWO_PI * (1 + 0.77 * thickness);
-	const alphaZeroLiftRad = -TWO_PI * maxCamber;
-	const stallAngleDeg = Math.max(8, 14 - maxCamber * 100 * 0.4 - Math.abs((thickness - 0.12) * 15));
-	const clMax = a0 * (stallAngleDeg * (Math.PI / 180) - alphaZeroLiftRad);
-	return { a0, alphaZeroLiftRad, clMax, stallAngleDeg, thickness };
+export function statsToParams(maxCamber: number, thickness: number, camberPos = 0.4): AirfoilParams {
+	return buildParams(maxCamber, thickness, naca4ZeroLiftAngle(maxCamber, camberPos));
 }

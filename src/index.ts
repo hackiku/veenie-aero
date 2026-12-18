@@ -40,7 +40,7 @@ export type { AirfoilProfile, AirfoilPoint } from './airfoil/naca';
 export type { AirfoilParams, AirfoilPolarFn } from './airfoil/types';
 
 // ── Param factories ───────────────────────────────────────────────────────────
-export { profileToParams, nacaToParams, statsToParams } from './airfoil/params';
+export { profileToParams, nacaToParams, statsToParams, zeroLiftAngle, naca4ZeroLiftAngle } from './airfoil/params';
 
 // ── Polar builder ─────────────────────────────────────────────────────────────
 export { thinAirfoilPolar, pitchingMoment } from './airfoil/polar';

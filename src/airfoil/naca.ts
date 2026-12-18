@@ -32,7 +32,7 @@ function thicknessAt(x: number, t: number): number {
 	);
 }
 
-function camberAt(x: number, m: number, p: number): { yc: number; dyc_dx: number } {
+export function camberAt(x: number, m: number, p: number): { yc: number; dyc_dx: number } {
 	if (m === 0 || p === 0) return { yc: 0, dyc_dx: 0 };
 	if (x < p) {
 		return {
