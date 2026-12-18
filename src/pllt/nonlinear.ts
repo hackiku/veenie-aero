@@ -131,13 +131,14 @@ export function solveNLLT(
 	const halfSpan = b / 2;
 
 	// ── Cosine-spaced stations (same convention as solvePLLT) ────────────────
-	// θ ∈ [π/(2N), π/2], running from near-tip to near-root.
-	// y = (b/2)·cosθ: y→0 at tip (θ=π/2), y→b/2 at root (θ→0).
+	// θ ∈ [π/(2N), π/2], running from near-tip to root.
+	// y = (b/2)·cosθ, measured from the centreline: y=0 at the root (θ=π/2),
+	// y→b/2 at the tip (θ→0).
 	const thetas = Array.from({ length: N }, (_, j) => ((j + 1) * Math.PI) / (2 * N));
 	const ys = thetas.map(th => halfSpan * Math.cos(th));
 
 	// Spanwise fraction: 1 at root, 0 at tip
-	const spanFracs = ys.map(y => y / halfSpan);
+	const spanFracs = ys.map(y => 1 - y / halfSpan);
 
 	// Chord: linear taper
 	const chords = spanFracs.map(sf => lerp(wing.rootChord, wing.tipChord, sf));
@@ -314,10 +315,14 @@ export function solveNLLT(
 		alphaEffDeg: alphaEff[j] / DEG,
 		alphaInducedDeg: alphaInduced[j] / DEG,
 		stallMargin: clMaxPerStation[j] - cls[j],
-	})).sort((a, b_) => b_.y - a.y);
+	})).sort((a, b_) => a.y - b_.y);
 
-	const firstStallStation = stations.findIndex(s => s.stallMargin < 0);
+	// Stations run root (y = 0) → tip. The first station to stall is the one
+	// with the least margin; null while every station is below its Cl_max.
 	const minStallMargin = Math.min(...stations.map(s => s.stallMargin));
+	const firstStallStation = minStallMargin < 0
+		? stations.findIndex(s => s.stallMargin === minStallMargin)
+		: -1;
 
 	return {
 		CL,

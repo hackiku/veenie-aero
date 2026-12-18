@@ -29,13 +29,11 @@
  *   - Sea-level density
  *   - Re linear scaling with chord
  *
- * ── Key insight on Oswald efficiency ─────────────────────────────────────────
- * In PLLT, a RECTANGULAR wing (taper=1.0) gives the highest Oswald e (~0.92),
- * NOT low-taper wings. An elliptic CHORD distribution gives elliptic LOAD, but
- * a tapered wing concentrates circulation near the tip where chord is small —
- * that's less efficient, not more. The "elliptic planform is optimal" result
- * applies to chord distribution, not taper ratio. Rectangular approximates
- * elliptic load distribution better than severe taper.
+ * ── Oswald efficiency vs taper ───────────────────────────────────────────────
+ * Classical PLLT result (Glauert; Anderson, Fundamentals of Aerodynamics,
+ * fig. 5.18): a straight tapered wing is closest to elliptic loading around
+ * taper ratio λ ≈ 0.3–0.4, where e is within a couple of percent of 1.
+ * A rectangular wing over-loads the tips and sits around e ≈ 0.93 at AR 10.
  *
  * ── Key insight on washout (the real engineering value) ──────────────────────
  * Washout (geometric twist, negative at tip) reduces tip AoA relative to root.
@@ -76,8 +74,7 @@ const gliderDef = {
 describe('solvePLLT — linear solver', () => {
 
 	it('rectangular wing (taper=1): Oswald e in physically valid range', () => {
-		// Rectangular chord → best approximation of elliptic load in PLLT.
-		// AR=10 rect should give e ≈ 0.88–0.95. (Glauert theory: rect ≈ 0.91)
+		// AR=10 rectangular: Glauert gives δ ≈ 0.05–0.08 → e ≈ 0.93.
 		const result = solvePLLT(
 			{ span: 3.0, rootChord: 0.3, tipChord: 0.3, twistDeg: 0, root: sym, tip: sym },
 			5, 16
@@ -86,22 +83,62 @@ describe('solvePLLT — linear solver', () => {
 		expect(result.oswald).toBeLessThan(0.99);
 	});
 
-	it('tapered wing has lower Oswald e than rectangular at same span', () => {
-		// Severe taper (λ=0.35) concentrates circulation near the small-chord tip.
-		// This shifts load away from the optimal elliptic distribution → lower e.
+	it('moderate taper (λ≈0.4) has higher Oswald e than rectangular', () => {
+		// Classical PLLT: taper near 0.3–0.4 gives near-elliptic loading.
 		const span = 3.0, rootChord = 0.3;
 		const rect = solvePLLT({ span, rootChord, tipChord: 0.3, twistDeg: 0, root: sym, tip: sym }, 5, 16);
-		const tapered = solvePLLT({ span, rootChord, tipChord: 0.3 * 0.35, twistDeg: 0, root: sym, tip: sym }, 5, 16);
-		expect(tapered.oswald).toBeLessThan(rect.oswald);
+		const tapered = solvePLLT({ span, rootChord, tipChord: 0.3 * 0.4, twistDeg: 0, root: sym, tip: sym }, 5, 16);
+		expect(tapered.oswald).toBeGreaterThan(rect.oswald);
+		expect(tapered.oswald).toBeGreaterThan(0.96);
 	});
 
-	it('mixed root/tip airfoils: e lower than uniform (documents expected behavior)', () => {
-		// Non-uniform a0 spanwise means the load distribution deviates from what
-		// the Fourier basis assumes — Oswald efficiency drops vs. a uniform wing.
+	it('cambered root + symmetric tip acts as aerodynamic washout on a rectangular wing', () => {
+		// The root's negative zero-lift angle loads the inboard wing more than the
+		// tip, moving the rectangular wing's load toward elliptic → higher e.
 		const def = { span: 3.0, rootChord: 0.3, tipChord: 0.3, twistDeg: 0 };
 		const mixed = solvePLLT({ ...def, root: cam, tip: sym }, 5, 16);
 		const uniform = solvePLLT({ ...def, root: sym, tip: sym }, 5, 16);
-		expect(mixed.oswald).toBeLessThan(uniform.oswald);
+		expect(mixed.oswald).toBeGreaterThan(uniform.oswald);
+		expect(mixed.CL).toBeGreaterThan(uniform.CL);
+	});
+
+	it('geometry runs root (y=0) → tip: root chord, twist and airfoil at the root', () => {
+		const r = solvePLLT(
+			{ span: 2.0, rootChord: 0.3, tipChord: 0.1, twistDeg: -4, root: cam, tip: sym },
+			4, 16,
+		);
+		const root = r.stations[0];
+		const tipSt = r.stations[r.stations.length - 1];
+		expect(root.y).toBeCloseTo(0, 6);
+		expect(root.chord).toBeCloseTo(0.3, 6);
+		expect(tipSt.y).toBeGreaterThan(0.95);   // near b/2 = 1.0
+		expect(tipSt.chord).toBeLessThan(0.11);
+		expect(tipSt.clMax).toBeCloseTo(sym.clMax, 1);
+		// y increases monotonically root → tip
+		for (let i = 1; i < r.stations.length; i++) {
+			expect(r.stations[i].y).toBeGreaterThan(r.stations[i - 1].y);
+		}
+	});
+
+	it('CL matches the lifting-line slope a = a0 / (1 + a0/(π·AR·e)) for a rectangular wing', () => {
+		const w = { span: 3.0, rootChord: 0.3, tipChord: 0.3, twistDeg: 0, root: sym, tip: sym };
+		const r = solvePLLT(w, 5, 16);
+		const AR = 10;
+		const slope = sym.a0 / (1 + sym.a0 / (Math.PI * AR * r.oswald));
+		const alphaEff = 5 * Math.PI / 180 - sym.alphaZeroLiftRad;
+		// Not identical (e here is the drag factor, not the lift-slope τ), but close
+		expect(r.CL).toBeGreaterThan(slope * alphaEff * 0.97);
+		expect(r.CL).toBeLessThan(slope * alphaEff * 1.03);
+	});
+
+	it('CDi = CL² / (π·AR·e) and stays positive for negative lift', () => {
+		const w = { span: 3.0, rootChord: 0.3, tipChord: 0.15, twistDeg: 0, root: sym, tip: sym };
+		const AR = 3 ** 2 / (3 * 0.225);
+		const pos = solvePLLT(w, 6, 16);
+		expect(pos.CDi).toBeCloseTo(pos.CL ** 2 / (Math.PI * AR * pos.oswald), 6);
+		const neg = solvePLLT(w, -6, 16);
+		expect(neg.CL).toBeLessThan(0);
+		expect(neg.CDi).toBeCloseTo(pos.CDi, 6);
 	});
 
 	it('CL increases monotonically with AoA in attached flow', () => {

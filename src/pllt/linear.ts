@@ -1,9 +1,9 @@
 /**
- * pllt/linear.ts — WingSection now exposes clMax for downstream use.
+ * pllt/linear.ts
  *
- * The only interface change: WingSection gains `clMax` field.
- * SpanwisePanel, StallMap, and CirculationArc all read it.
- * Everything else identical to original.
+ * Classical Prandtl lifting-line solve (Glauert Fourier series, N odd terms,
+ * cosine-spaced collocation on one semi-span). Chord, twist and section
+ * properties vary linearly from root (y = 0) to tip (y = b/2).
  */
 
 import { solveLinearSystem } from './math';
@@ -58,7 +58,9 @@ export function solvePLLT(wing: LinearWingDef, alphaDeg: number, N = 16): PLLTRe
 	for (let j = 1; j <= N; j++) {
 		const theta = (j * Math.PI) / (2 * N);
 		const y = (b / 2) * Math.cos(theta);
-		const spanFrac = y / (b / 2);
+		// y is measured from the centreline (θ=π/2 → y=0 is the root, θ→0 is the tip).
+		// spanFrac is 1 at the root and 0 at the tip.
+		const spanFrac = 1 - y / (b / 2);
 
 		const chordLocal = wing.tipChord + (wing.rootChord - wing.tipChord) * spanFrac;
 		const a0Local = tip.a0 + (root.a0 - tip.a0) * spanFrac;
@@ -87,26 +89,15 @@ export function solvePLLT(wing: LinearWingDef, alphaDeg: number, N = 16): PLLTRe
 	const area = b * (wing.rootChord + wing.tipChord) / 2;
 	const AR = b ** 2 / area;
 
-	// CL via spanwise numerical integration
-	const thetaArr = Array.from({ length: N }, (_, j) => ((j + 1) * Math.PI) / (2 * N));
-	let CL_num = 0;
-	for (let j = 0; j < N; j++) {
-		let sumG = 0;
-		for (let k = 0; k < N; k++) sumG += An[k] * Math.sin((2 * k + 1) * thetaArr[j]);
-		const cl_j = (4 * b / stData[j].chord) * sumG;
-		const dy = j < N - 1
-			? Math.abs((b / 2) * Math.cos(thetaArr[j]) - (b / 2) * Math.cos(thetaArr[j + 1]))
-			: (b / 2) * Math.cos(thetaArr[j]);
-		CL_num += cl_j * stData[j].chord * dy;
-	}
-	const CL = (2 / area) * CL_num;
-
-	const a0ref = wing.root.a0;
+	// Glauert's closed-form results for the Fourier series:
+	//   CL  = π·AR·A₁
+	//   CDi = π·AR·Σ n·Aₙ²      (always ≥ 0, also for negative lift)
+	//   e   = A₁² / Σ n·Aₙ²
 	let sumNAn2 = 0;
 	for (let k = 0; k < N; k++) sumNAn2 += (2 * k + 1) * An[k] ** 2;
-	const oswaldFourier = An[0] ** 2 / sumNAn2;
-	const CDi = CL > 0 ? CL ** 2 / (Math.PI * AR * oswaldFourier) : 0;
-	const oswald = oswaldFourier;
+	const CL = Math.PI * AR * An[0];
+	const CDi = Math.PI * AR * sumNAn2;
+	const oswald = sumNAn2 > 0 ? An[0] ** 2 / sumNAn2 : 1;
 
 	const liftSlope = (root.a0 * Math.PI * AR) / (root.a0 + Math.PI * AR);
 
@@ -133,10 +124,14 @@ export function solvePLLT(wing: LinearWingDef, alphaDeg: number, N = 16): PLLTRe
 		};
 	});
 
-	stations.sort((a, b) => b.y - a.y);
+	stations.sort((a, b) => a.y - b.y);
 
-	const firstStallStation = stations.findIndex(s => s.stallMargin < 0);
+	// Stations run root (y = 0) → tip. The first station to stall is the one
+	// with the least margin; null while every station is below its Cl_max.
 	const minStallMargin = Math.min(...stations.map(s => s.stallMargin));
+	const firstStallStation = minStallMargin < 0
+		? stations.findIndex(s => s.stallMargin === minStallMargin)
+		: -1;
 
 	return {
 		CL,
